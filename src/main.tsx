@@ -7,21 +7,16 @@ import "@fontsource-variable/inter";
 import "@fontsource-variable/jetbrains-mono";
 import "./styles.css";
 
-import { THEME_INIT_SCRIPT } from "./lib/theme";
-import { MOTION_INIT_SCRIPT } from "./lib/motion";
+import { applySavedTheme } from "./lib/theme-init";
+import { applySavedMotion } from "./lib/motion-init";
 import { bootLog, installErrorLogging, mark, warmUpStorage } from "./lib/boot";
 
 installErrorLogging();
 mark("boot");
 
 // Apply saved theme and motion preferences before first paint.
-for (const script of [THEME_INIT_SCRIPT, MOTION_INIT_SCRIPT]) {
-  try {
-    new Function(script)();
-  } catch {
-    // Preferences are optional; defaults apply.
-  }
-}
+applySavedTheme();
+applySavedMotion();
 
 // Firebase (pulled in by the router's routes) picks its storage when it loads, so make sure
 // IndexedDB answers first; until then the splash in index.html stays up.

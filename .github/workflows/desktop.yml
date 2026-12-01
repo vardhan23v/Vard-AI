@@ -35,6 +35,10 @@ jobs:
         run: bun test
         working-directory: harness
 
+      - name: Firestore rules tests
+        run: bun run test
+        working-directory: firestore-tests
+
   dmg:
     needs: check
     runs-on: macos-latest

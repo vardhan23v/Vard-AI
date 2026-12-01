@@ -24,8 +24,51 @@ const PROVIDERS: &[&str] = &["anthropic", "openai", "google", "ollama", "openai-
 const EVENT_AGENT: &str = "agent://event";
 const EVENT_AGENT_STATUS: &str = "agent://status";
 
+/// The running sidecar, tagged with a generation number. Each spawn gets a new generation, so
+/// the exit event of a process that was already replaced (after a restart) can't clear its
+/// successor from the slot. Without the tag, a late exit left the new process running but
+/// untracked, and the next request spawned yet another one.
+struct Slot<C> {
+    generation: u64,
+    child: Option<C>,
+}
+
+impl<C> Default for Slot<C> {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            child: None,
+        }
+    }
+}
+
+impl<C> Slot<C> {
+    /// Stores a newly spawned child and returns its generation.
+    fn install(&mut self, child: C) -> u64 {
+        self.generation += 1;
+        self.child = Some(child);
+        self.generation
+    }
+
+    /// Removes the current child (to kill it), whatever its generation.
+    fn take(&mut self) -> Option<C> {
+        self.child.take()
+    }
+
+    /// Called when the process of `generation` exits. Clears the slot only if that process is
+    /// still the current one; returns whether it was.
+    fn exited(&mut self, generation: u64) -> bool {
+        if self.generation == generation {
+            self.child = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Default)]
-struct Agent(Mutex<Option<CommandChild>>);
+struct Agent(Mutex<Slot<CommandChild>>);
 
 fn check_provider(provider: &str) -> Result<(), String> {
     if PROVIDERS.contains(&provider) {
@@ -132,7 +175,9 @@ fn inject_keys(msg: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_agent(app: &AppHandle) -> Result<(), String> {
+/// Starts the sidecar and stores it in `slot`. The caller holds the `Agent` lock, so two
+/// requests arriving together can't both see "not running" and start two agents.
+fn spawn_agent(app: &AppHandle, slot: &mut Slot<CommandChild>) -> Result<(), String> {
     let (mut rx, child) = app
         .shell()
         .sidecar("vard")
@@ -141,7 +186,7 @@ fn spawn_agent(app: &AppHandle) -> Result<(), String> {
         .spawn()
         .map_err(|e| e.to_string())?;
 
-    *app.state::<Agent>().0.lock().unwrap() = Some(child);
+    let generation = slot.install(child);
     let _ = app.emit(EVENT_AGENT_STATUS, "running");
 
     let app = app.clone();
@@ -170,8 +215,12 @@ fn spawn_agent(app: &AppHandle) -> Result<(), String> {
                     eprint!("[vard agent] {}", String::from_utf8_lossy(&bytes));
                 }
                 CommandEvent::Terminated(status) => {
-                    *app.state::<Agent>().0.lock().unwrap() = None;
-                    let _ = app.emit(EVENT_AGENT_STATUS, format!("stopped:{:?}", status.code));
+                    // A process replaced by a restart exits after its successor started: leave
+                    // the successor alone and don't tell the UI the agent stopped.
+                    let current = app.state::<Agent>().0.lock().unwrap().exited(generation);
+                    if current {
+                        let _ = app.emit(EVENT_AGENT_STATUS, format!("stopped:{:?}", status.code));
+                    }
                     break;
                 }
                 _ => {}
@@ -184,23 +233,25 @@ fn spawn_agent(app: &AppHandle) -> Result<(), String> {
 /// Send one request to the sidecar, starting it first if needed.
 #[tauri::command]
 fn agent_send(app: AppHandle, agent: State<'_, Agent>, mut message: Value) -> Result<(), String> {
-    if agent.0.lock().unwrap().is_none() {
-        spawn_agent(&app)?;
-    }
+    // Keys first: reading the Keychain can wait on a macOS prompt, so don't hold the lock for it.
     inject_keys(&mut message)?;
     let mut line = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
     line.push(b'\n');
-    let mut guard = agent.0.lock().unwrap();
-    let child = guard.as_mut().ok_or("agent is not running")?;
+    let mut slot = agent.0.lock().unwrap();
+    if slot.child.is_none() {
+        spawn_agent(&app, &mut slot)?;
+    }
+    let child = slot.child.as_mut().ok_or("agent is not running")?;
     child.write(&line).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn agent_restart(app: AppHandle, agent: State<'_, Agent>) -> Result<(), String> {
-    if let Some(child) = agent.0.lock().unwrap().take() {
+    let mut slot = agent.0.lock().unwrap();
+    if let Some(child) = slot.take() {
         let _ = child.kill();
     }
-    spawn_agent(&app)
+    spawn_agent(&app, &mut slot)
 }
 
 /// Appends one line from the WebView's boot log to `~/Library/Logs/ai.vard.desktop/frontend.log`.
@@ -257,4 +308,40 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Slot;
+
+    #[test]
+    fn exit_of_current_process_clears_the_slot() {
+        let mut slot = Slot::default();
+        let gen = slot.install("first");
+        assert!(slot.exited(gen));
+        assert!(slot.child.is_none());
+    }
+
+    #[test]
+    fn late_exit_after_restart_keeps_the_new_process() {
+        let mut slot = Slot::default();
+        let old = slot.install("old");
+        // Restart: kill the old one and start a new one before the old exit event arrives.
+        assert_eq!(slot.take(), Some("old"));
+        let new = slot.install("new");
+        // The old process's exit event comes in late.
+        assert!(!slot.exited(old));
+        assert_eq!(slot.child, Some("new"));
+        // The new process's own exit still clears it.
+        assert!(slot.exited(new));
+        assert!(slot.child.is_none());
+    }
+
+    #[test]
+    fn exit_after_failed_restart_is_reported() {
+        let mut slot = Slot::default();
+        let gen = slot.install("only");
+        slot.take(); // restart killed it, but the new spawn failed
+        assert!(slot.exited(gen));
+    }
 }

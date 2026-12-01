@@ -1,11 +1,188 @@
 rules_version = '2';
 
-// Vard AI: every document lives under users/{uid}, readable and writable only
-// by that signed-in user. Nothing else is accessible.
+// Vard AI. All data lives under users/{uid}. Only that signed-in user can read or write it.
+// Each collection the app writes has an explicit schema: allowed keys, types, size caps and
+// an immutable created_at. Any path not listed here is denied.
+//
+// Shapes come from src/features/chat/api.ts and src/features/agent/projects.ts. If you add a
+// field there, add it here and in firestore-tests/, or the write will be rejected.
+//
+// Rules see the whole document after a write (request.resource.data), so a partial updateDoc
+// is checked against the merged result. Older docs may lack fields, so per-field checks run
+// only when the key is present; required keys are enforced on create.
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /users/{uid}/{document=**} {
-      allow read, write: if request.auth != null && request.auth.uid == uid;
+
+    // ---------- helpers ----------
+
+    function isOwner(uid) {
+      return request.auth != null && request.auth.uid == uid;
     }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    // ISO-8601 from Date.toISOString(), e.g. 2026-11-25T10:00:00.000Z
+    function isTimestamp(v) {
+      return v is string && v.size() <= 40
+        && v.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$');
+    }
+
+    function isStr(v, max) {
+      return v is string && v.size() <= max;
+    }
+
+    function isStrOrNull(v, max) {
+      return v == null || isStr(v, max);
+    }
+
+    function isCountOrNull(v) {
+      return v == null || (v is number && v >= 0 && v <= 1000000000000);
+    }
+
+    // Valid if `key` is absent, or present and `ok` holds for its value.
+    function opt(d, key, ok) {
+      return !(key in d) || ok;
+    }
+
+    function timestampsOk(d) {
+      return opt(d, 'created_at', isTimestamp(d.get('created_at', '')))
+        && opt(d, 'updated_at', isTimestamp(d.get('updated_at', '')));
+    }
+
+    // created_at never changes once written (absent stays absent).
+    function createdAtUnchanged() {
+      return request.resource.data.get('created_at', null) == resource.data.get('created_at', null);
+    }
+
+    // Size caps, in characters.
+    function SHORT() { return 200; }      // titles, names, provider/model ids
+    function STATUS() { return 64; }
+    function MEDIUM() { return 50000; }   // summaries, diff stats, verify command
+    function LONG() { return 200000; }    // message content, prompts, plans (~200 KB)
+
+    // ---------- users/{uid}/conversations/{conversationId} ----------
+
+    function conversationKeys() {
+      return ['title', 'provider', 'model', 'pinned', 'archived', 'created_at', 'updated_at'];
+    }
+
+    function conversationOk(d) {
+      return d.keys().hasOnly(conversationKeys())
+        && opt(d, 'title', isStr(d.get('title', ''), SHORT()))
+        && opt(d, 'provider', isStrOrNull(d.get('provider', null), SHORT()))
+        && opt(d, 'model', isStrOrNull(d.get('model', null), SHORT()))
+        && opt(d, 'pinned', d.get('pinned', false) is bool)
+        && opt(d, 'archived', d.get('archived', false) is bool)
+        && timestampsOk(d);
+    }
+
+    // ---------- .../conversations/{conversationId}/messages/{messageId} ----------
+
+    function messageKeys() {
+      return ['role', 'content', 'provider', 'model', 'input_tokens', 'output_tokens', 'created_at'];
+    }
+
+    function messageOk(d) {
+      return d.keys().hasAll(messageKeys())
+        && d.keys().hasOnly(messageKeys())
+        && d.role in ['user', 'assistant', 'system']
+        && isStr(d.content, LONG())
+        && isStrOrNull(d.provider, SHORT())
+        && isStrOrNull(d.model, SHORT())
+        && isCountOrNull(d.input_tokens)
+        && isCountOrNull(d.output_tokens)
+        && isTimestamp(d.created_at);
+    }
+
+    // ---------- users/{uid}/projects/{projectId} ----------
+
+    function projectKeys() {
+      return ['name', 'verify_command', 'command_allowlist', 'created_at', 'updated_at'];
+    }
+
+    // Rules can't loop, so allowlist entries aren't type-checked one by one: the count is
+    // capped, and the 1 MiB document limit bounds the rest.
+    function projectOk(d) {
+      return d.keys().hasOnly(projectKeys())
+        && opt(d, 'name', isStr(d.get('name', ''), SHORT()))
+        && opt(d, 'verify_command', isStrOrNull(d.get('verify_command', null), MEDIUM()))
+        && opt(d, 'command_allowlist',
+               d.get('command_allowlist', []) is list
+               && d.get('command_allowlist', []).size() <= 200)
+        && timestampsOk(d);
+    }
+
+    // ---------- users/{uid}/projects/{projectId}/tasks/{taskId} ----------
+
+    function taskKeys() {
+      return ['prompt', 'status', 'provider', 'model', 'mode', 'branch', 'plan', 'summary',
+              'diff_stat', 'steps', 'input_tokens', 'output_tokens', 'created_at', 'updated_at'];
+    }
+
+    function taskRequiredKeys() {
+      return ['prompt', 'status', 'provider', 'model', 'created_at', 'updated_at'];
+    }
+
+    function taskOk(d) {
+      return d.keys().hasOnly(taskKeys())
+        && opt(d, 'prompt', isStr(d.get('prompt', ''), LONG()))
+        && opt(d, 'status', isStr(d.get('status', ''), STATUS()))
+        && opt(d, 'provider', isStrOrNull(d.get('provider', null), SHORT()))
+        && opt(d, 'model', isStrOrNull(d.get('model', null), SHORT()))
+        && opt(d, 'mode', d.get('mode', 'single') in ['single', 'team'])
+        && opt(d, 'branch', isStrOrNull(d.get('branch', null), 400))
+        && opt(d, 'plan', isStrOrNull(d.get('plan', null), LONG()))
+        && opt(d, 'summary', isStrOrNull(d.get('summary', null), MEDIUM()))
+        && opt(d, 'diff_stat', isStrOrNull(d.get('diff_stat', null), MEDIUM()))
+        && opt(d, 'steps', isCountOrNull(d.get('steps', null)))
+        && opt(d, 'input_tokens', isCountOrNull(d.get('input_tokens', null)))
+        && opt(d, 'output_tokens', isCountOrNull(d.get('output_tokens', null)))
+        && timestampsOk(d);
+    }
+
+    // ---------- matches ----------
+
+    match /users/{uid} {
+      match /conversations/{conversationId} {
+        allow read, delete: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && incoming().keys().hasAll(conversationKeys())
+          && conversationOk(incoming());
+        allow update: if isOwner(uid)
+          && conversationOk(incoming())
+          && createdAtUnchanged();
+
+        match /messages/{messageId} {
+          allow read, delete: if isOwner(uid);
+          allow create: if isOwner(uid) && messageOk(incoming());
+          // The app never edits a message in place (regenerate deletes and re-adds).
+          allow update: if false;
+        }
+      }
+
+      match /projects/{projectId} {
+        allow read, delete: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && incoming().keys().hasAll(projectKeys())
+          && projectOk(incoming());
+        allow update: if isOwner(uid)
+          && projectOk(incoming())
+          && createdAtUnchanged();
+
+        match /tasks/{taskId} {
+          allow read, delete: if isOwner(uid);
+          allow create: if isOwner(uid)
+            && incoming().keys().hasAll(taskRequiredKeys())
+            && taskOk(incoming());
+          allow update: if isOwner(uid)
+            && taskOk(incoming())
+            && createdAtUnchanged();
+        }
+      }
+    }
+
+    // Anything else (users/{uid} itself, unknown collections) has no allow, so it's denied.
   }
 }
