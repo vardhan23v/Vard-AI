@@ -6,11 +6,9 @@ import {
   type ThemeCtx,
   type ThemeMode,
 } from "./theme-context";
+import { ACCENT_KEY, MODE_KEY } from "./theme-init";
 
 export type { ThemeAccent, ThemeMode } from "./theme-context";
-
-const MODE_KEY = "vard-theme-mode";
-const ACCENT_KEY = "vard-theme-accent";
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [mode, setModeState] = useState<ThemeMode>("dark");
@@ -48,6 +46,3 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
 }
-
-// Inline script that runs before hydration to prevent flash of wrong theme.
-export const THEME_INIT_SCRIPT = `(function(){try{var m=localStorage.getItem('${MODE_KEY}');var a=localStorage.getItem('${ACCENT_KEY}');var h=document.documentElement;if(m==='light'){h.classList.remove('dark');h.classList.add('light');}else{h.classList.add('dark');h.classList.remove('light');}h.setAttribute('data-accent',(a==='cerulean'||a==='sage'?a:'star'));}catch(e){}})();`;

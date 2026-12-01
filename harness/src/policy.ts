@@ -35,6 +35,8 @@ export interface ProjectRules {
   mcp?: McpRules;
   /** Origins (outside this Mac) the browser agent may open without asking. */
   browserOrigins?: string[];
+  /** run_command's sandbox blocks outbound network (localhost stays reachable). */
+  denyNetwork?: boolean;
 }
 
 export interface RulesStore {
@@ -56,6 +58,7 @@ export class FileRulesStore implements RulesStore {
         tools: raw.tools ?? [],
         mcp: raw.mcp ?? {},
         ...(raw.browserOrigins ? { browserOrigins: raw.browserOrigins } : {}),
+        ...(raw.denyNetwork === true ? { denyNetwork: true } : {}),
       };
     } catch {
       return { allowlist: [], tools: [] };
@@ -75,6 +78,16 @@ export class MemoryRulesStore implements RulesStore {
   save(rules: ProjectRules) {
     this.rules = structuredClone(rules);
   }
+}
+
+/**
+ * Whether shell commands for this project run without outbound network: `denyNetwork` in
+ * `<project>/.vard/policy.json`, or `VARD_SANDBOX_NETWORK=deny` in the harness environment.
+ * The command sandbox keeps `.vard/` read-only, so a command can't lift this for itself.
+ */
+export function commandNetworkDenied(projectRoot: string, env = process.env): boolean {
+  if (env.VARD_SANDBOX_NETWORK === "deny") return true;
+  return new FileRulesStore(realpathLoose(projectRoot)).load().denyNetwork === true;
 }
 
 /** Create `<project>/.vard/` with a .gitignore so harness state never shows up in the user's diff. */
